@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow';
 import { useEffect, useRef, useCallback } from 'react';
 import { useTaskStore } from '../stores/taskStore';
 import { WSMessage, WSErrorPayload, Task, Workspace, TaskSummary, SuggestedAction, ChatMessage, WaitingInputType } from '@claudia/shared';
@@ -155,7 +156,28 @@ export function useWebSocket() {
         clearWaitingInput,
         setArchivedTasks,
         removeArchivedTask
-    } = useTaskStore();
+    } = useTaskStore(useShallow(state => ({
+        setConnected: state.setConnected,
+        setServerReloading: state.setServerReloading,
+        setOffline: state.setOffline,
+        setTasks: state.setTasks,
+        addTask: state.addTask,
+        updateTask: state.updateTask,
+        deleteTask: state.deleteTask,
+        selectTask: state.selectTask,
+        setWorkspaces: state.setWorkspaces,
+        addWorkspace: state.addWorkspace,
+        updateWorkspace: state.updateWorkspace,
+        removeWorkspace: state.removeWorkspace,
+        setTaskSummary: state.setTaskSummary,
+        addChatMessage: state.addChatMessage,
+        setChatMessages: state.setChatMessages,
+        setChatTyping: state.setChatTyping,
+        setWaitingInput: state.setWaitingInput,
+        clearWaitingInput: state.clearWaitingInput,
+        setArchivedTasks: state.setArchivedTasks,
+        removeArchivedTask: state.removeArchivedTask,
+    })));
 
     const connect = useCallback(async () => {
         const currentState = wsRef.current?.readyState;

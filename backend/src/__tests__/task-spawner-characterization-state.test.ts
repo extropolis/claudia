@@ -26,6 +26,8 @@ vi.mock('node-pty', () => ({
     spawn: (file: string, args: string[], opts: Record<string, unknown>) => fakePtySpawn(file, args, opts),
 }));
 
+vi.mock('child_process', async importOriginal => ({ ...await importOriginal<typeof import('child_process')>() }));
+import * as childProcess from 'child_process';
 import { TaskSpawner } from '../task-spawner.js';
 
 interface InternalLike {
@@ -56,6 +58,7 @@ interface Internals {
     configStore: unknown;
     lastPollTime: number;
     checkTaskStates(): void;
+    taskkillTrees(pids: number[], synchronous?: boolean): void;
     transitionTaskState(task: InternalLike, state: string, wit: unknown, reason: string): void;
     queueParentNotification(child: InternalLike, state: string): void;
     setupProcessHandlers(task: InternalLike): void;
@@ -150,6 +153,7 @@ beforeEach(() => {
 
 afterEach(() => {
     try { spawner.destroy(); } catch { /* best effort */ }
+    vi.restoreAllMocks();
     vi.useRealTimers();
     vi.unstubAllEnvs();
     try { rmSync(base, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch { /* best effort */ }
@@ -240,6 +244,87 @@ describe('CHARACTERIZATION: output growth -> busy', () => {
 // ===========================================================================
 // stable output: busy -> waiting_input / idle
 // ===========================================================================
+
+describe('Windows process cleanup', () => {
+    it('flushes pending tree kills synchronously during shutdown', async () => {
+        const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
+        const exec = vi.spyOn(childProcess, 'execFile').mockImplementation(() => ({}) as any);
+        const sync = vi.spyOn(childProcess, 'execFileSync').mockReturnValue(Buffer.alloc(0));
+        try {
+            Object.defineProperty(process, 'platform', { value: 'win32' });
+            internals.taskkillTrees([101]);
+            internals.taskkillTrees([], true);
+            await Promise.resolve();
+            expect(sync).toHaveBeenCalledWith('taskkill', ['/PID', '101', '/T', '/F'], expect.any(Object));
+            expect(exec).not.toHaveBeenCalled();
+        } finally { Object.defineProperty(process, 'platform', descriptor); }
+    });
+
+    it('batches same-tick tree kills without waiting for a child process', async () => {
+        const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
+        const exec = vi.spyOn(childProcess, 'execFile').mockImplementation(() => ({}) as any);
+        const sync = vi.spyOn(childProcess, 'execFileSync');
+        try {
+            Object.defineProperty(process, 'platform', { value: 'win32' });
+            internals.taskkillTrees([101]);
+            internals.taskkillTrees([102, 101]);
+            expect(exec).not.toHaveBeenCalled();
+            await Promise.resolve();
+            expect(exec).toHaveBeenCalledTimes(1);
+            expect(exec.mock.calls[0][0]).toBe('taskkill');
+            expect(exec.mock.calls[0][1]).toEqual(['/PID', '101', '/PID', '102', '/T', '/F']);
+            expect(sync).not.toHaveBeenCalled();
+        } finally { Object.defineProperty(process, 'platform', descriptor); }
+    });
+});
+
+describe('long-session polling regressions', () => {
+    it('sees equal-sized chunks after the 2MB history buffer is full', async () => {
+        const cap = 2 * 1024 * 1024;
+        const task = makeTask({ state: 'busy', outputHistory: Array.from({ length: 2048 }, () => Buffer.alloc(1024, 120)),
+            totalOutputSize: cap, lastOutputLength: cap });
+        internals.setupProcessHandlers(task);
+        for (let i = 0; i < 3; i++) {
+            task.process.emitData('y'.repeat(1024));
+            internals.checkTaskStates();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(task.totalOutputSize).toBe(cap);
+            expect(task.state).toBe('busy');
+        }
+        expect(internals.captureTokenUsage).not.toHaveBeenCalled();
+    });
+
+    it('coalesces slow completion checks and rejects results after fresh output', async () => {
+        const task = makeTask({ state: 'busy' });
+        internals.setupProcessHandlers(task);
+        let finish!: () => void;
+        vi.mocked(internals.captureTokenUsage).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+        internals.checkTaskStates();
+        internals.checkTaskStates();
+        internals.checkTaskStates();
+        expect(internals.captureTokenUsage).toHaveBeenCalledTimes(1);
+        expect(internals.captureGitStateAfterTask).toHaveBeenCalledTimes(1);
+        task.process.emitData('new turn output');
+        finish();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(task.state).toBe('busy');
+        internals.checkTaskStates(); // observe the new bytes
+        internals.checkTaskStates(); // now genuinely quiet
+        await vi.advanceTimersByTimeAsync(0);
+        expect(task.state).toBe('idle');
+    });
+
+    it('does not settle a replaced task after a pending completion check', async () => {
+        const task = makeTask({ state: 'busy' });
+        let finish!: () => void;
+        vi.mocked(internals.captureTokenUsage).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+        internals.checkTaskStates();
+        internals.tasks.delete(task.id);
+        finish();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(task.state).toBe('busy');
+    });
+});
 
 describe('CHARACTERIZATION: stable output -> waiting_input or idle', () => {
     it('classifies a stable permission dialog as waiting_input and announces it', () => {

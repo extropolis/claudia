@@ -248,15 +248,15 @@ describe('computeCpuBusyPct', () => {
 });
 
 describe('measurement helpers', () => {
-    it('measures this process and reports a plausible size', () => {
-        const m = measureRssByPid([process.pid]);
+    it('measures this process and reports a plausible size', async () => {
+        const m = await measureRssByPid([process.pid]);
         const bytes = m.get(process.pid);
         expect(bytes).toBeGreaterThan(1 * MB);
         expect(bytes).toBeLessThan(8000 * MB);
     });
 
-    it('returns an empty map for no pids', () => {
-        expect(measureRssByPid([]).size).toBe(0);
+    it('returns an empty map for no pids', async () => {
+        expect((await measureRssByPid([])).size).toBe(0);
     });
 
     it('derives a budget as a share of system RAM', () => {

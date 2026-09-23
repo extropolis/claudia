@@ -17,7 +17,9 @@
  * depending on the host's memory state.
  */
 
-import { execFileSync } from 'child_process';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+const execFileAsync = promisify(execFile);
 import os from 'os';
 import { createLogger } from './logger.js';
 
@@ -131,14 +133,14 @@ export function selectTasksToDisconnect(input: SelectionInput): SelectionResult 
  * matter most. It is therefore a lower bound, which argues for a conservative
  * budget that trips before swapping begins rather than after.
  */
-export function measureRssByPid(pids: number[]): Map<number, number> {
+export async function measureRssByPid(pids: number[]): Promise<Map<number, number>> {
     const out = new Map<number, number>();
     if (pids.length === 0) return out;
 
     try {
         if (process.platform === 'win32') {
             // tasklist reports "Mem Usage" in KB with thousands separators.
-            const csv = execFileSync('tasklist', ['/FO', 'CSV', '/NH'], {
+            const { stdout: csv } = await execFileAsync('tasklist', ['/FO', 'CSV', '/NH'], {
                 encoding: 'utf-8',
                 timeout: 10_000,
             });
@@ -152,7 +154,7 @@ export function measureRssByPid(pids: number[]): Map<number, number> {
                 if (Number.isFinite(kb)) out.set(pid, kb * 1024);
             }
         } else {
-            const stdout = execFileSync('ps', ['-o', 'pid=,rss=', '-p', pids.join(',')], {
+            const { stdout } = await execFileAsync('ps', ['-o', 'pid=,rss=', '-p', pids.join(',')], {
                 encoding: 'utf-8',
                 timeout: 10_000,
             });

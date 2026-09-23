@@ -8,8 +8,7 @@
  * a partial (no stop_reason) and a final (with stop_reason). We only count the
  * FINAL entry to avoid double-counting. We track seen UUIDs for this purpose.
  */
-import * as fs from 'fs';
-import * as readline from 'readline';
+import { open } from 'fs/promises';
 import { TaskTokenUsage, ModelTokenUsage, ModelPricing } from '@claudia/shared';
 // Session-file locations live behind the CodeBackend seam; this standalone
 // module has no backend instance, so it uses the exported pure helper.
@@ -22,28 +21,6 @@ interface JsonlUsage {
     output_tokens?: number;
     cache_creation_input_tokens?: number;
     cache_read_input_tokens?: number;
-}
-
-/** Structure of an assistant message in the JSONL */
-interface JsonlAssistantEntry {
-    type: string;
-    uuid?: string;
-    message?: {
-        model?: string;
-        role?: string;
-        usage?: JsonlUsage;
-        stop_reason?: string | null;
-    };
-    costUSD?: number;
-}
-
-/** Structure of a tool result entry with subagent usage */
-interface JsonlToolResultEntry {
-    type: string;
-    uuid?: string;
-    toolUseResult?: {
-        usage?: JsonlUsage;
-    };
 }
 
 /**
@@ -70,203 +47,159 @@ export function calculateCost(
     return inputCost + outputCost + cacheCreateCost + cacheReadCost;
 }
 
-/**
- * Parse a Claude Code session JSONL file and extract aggregated token usage.
- * Reads the file line-by-line using readline (same pattern as conversation-parser.ts).
- *
- * Deduplication: Only counts assistant entries with a stop_reason (final entries),
- * skipping partial/streaming entries. Tracks UUIDs to avoid double-counting.
- *
- * Also includes tool result entries that contain subagent usage data.
- *
- * @param sessionFilePath - Absolute path to the .jsonl session file
- * @param pricingMap - Optional pricing map for cost calculation (model name -> pricing)
- * @returns Aggregated token usage, or null if the file doesn't exist
- */
+interface UsageEntry { model: string; usage: JsonlUsage; costUSD?: number }
+interface UsageIndex {
+    identity: string;
+    size: number;
+    modified: string;
+    offset: number;
+    boundary: Buffer;
+    entries: Map<string, UsageEntry>;
+    models: Record<string, ModelTokenUsage>;
+}
+
+// Keep only small usage records, never transcript content. Bound both the number
+// of cached sessions and their total UUID count; evicted sessions rebuild on demand.
+const usageIndexes = new Map<string, UsageIndex>();
+const scans = new Map<string, Promise<UsageIndex | null>>();
+const scanWaiters: Array<() => void> = [];
+let activeScans = 0;
+
+function applyUsage(index: UsageIndex, key: string, next: UsageEntry): void {
+    const previous = index.entries.get(key);
+    const adjust = (entry: UsageEntry, sign: number) => {
+        const totals = index.models[entry.model] ??= {
+            inputTokens: 0, outputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0, costUsd: 0,
+        };
+        totals.inputTokens += sign * (entry.usage.input_tokens || 0);
+        totals.outputTokens += sign * (entry.usage.output_tokens || 0);
+        totals.cacheCreationTokens += sign * (entry.usage.cache_creation_input_tokens || 0);
+        totals.cacheReadTokens += sign * (entry.usage.cache_read_input_tokens || 0);
+        totals.costUsd += sign * (entry.costUSD || 0);
+    };
+    if (previous) adjust(previous, -1);
+    adjust(next, 1);
+    index.entries.set(key, next);
+}
+
+function indexLine(index: UsageIndex, line: Buffer): void {
+    try {
+        const entry = JSON.parse(line.toString('utf8'));
+        if (entry.type === 'assistant' && entry.uuid && entry.message?.usage && entry.message.stop_reason) {
+            applyUsage(index, `assistant:${entry.uuid}`, {
+                model: entry.message.model || 'unknown', usage: entry.message.usage, costUSD: entry.costUSD,
+            });
+        } else if (entry.type === 'user' && entry.uuid && entry.toolUseResult?.usage) {
+            applyUsage(index, `tool:${entry.uuid}`, { model: 'subagent', usage: entry.toolUseResult.usage });
+        }
+    } catch { /* Incomplete last lines are re-read on the next scan. */ }
+}
+
+async function refreshUsageIndex(filePath: string): Promise<UsageIndex | null> {
+    // Reserve a slot before yielding; a completing scan hands its slot directly
+    // to the next waiter, avoiding bursts of unbounded filesystem work.
+    if (activeScans >= 2) await new Promise<void>(resolve => scanWaiters.push(resolve));
+    else activeScans++;
+    let file: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+        file = await open(filePath, 'r');
+        const stat = await file.stat();
+        const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+        const modified = `${stat.mtimeMs}:${stat.ctimeMs}`;
+        let index = usageIndexes.get(filePath);
+        usageIndexes.delete(filePath);
+        if (index && (index.identity !== identity || stat.size < index.size
+            || (stat.size === index.size && modified !== index.modified))) index = undefined;
+        // Detect replacement-in-place followed by growth at the saved boundary.
+        if (index && stat.size !== index.size && index.boundary.length) {
+            const boundary = Buffer.alloc(index.boundary.length);
+            await file.read(boundary, 0, boundary.length, index.offset - boundary.length);
+            if (!boundary.equals(index.boundary)) index = undefined;
+        }
+        index ??= {
+            identity, size: 0, modified: '', offset: 0, boundary: Buffer.alloc(0),
+            entries: new Map(), models: Object.create(null),
+        };
+        if (index.size !== stat.size || index.modified !== modified) {
+            let position = index.offset;
+            let pending: Buffer[] = [];
+            let pendingBytes = 0;
+            while (position < stat.size) {
+                const chunk = Buffer.alloc(Math.min(64 * 1024, stat.size - position));
+                const { bytesRead } = await file.read(chunk, 0, chunk.length, position);
+                if (!bytesRead) break;
+                position += bytesRead;
+                const data = chunk.subarray(0, bytesRead);
+                let start = 0;
+                for (let newline = data.indexOf(10, start); newline !== -1; newline = data.indexOf(10, start)) {
+                    const tail = data.subarray(start, newline);
+                    indexLine(index, pending.length ? Buffer.concat([...pending, tail], pendingBytes + tail.length) : tail);
+                    pending = [];
+                    pendingBytes = 0;
+                    start = newline + 1;
+                }
+                if (start < data.length) {
+                    pending.push(data.subarray(start));
+                    pendingBytes += data.length - start;
+                }
+                index.offset = position - pendingBytes;
+            }
+            // Accept complete JSON at EOF for older files without a newline,
+            // but retain the offset BEFORE it so split writes are retried.
+            if (pending.length) indexLine(index, Buffer.concat(pending, pendingBytes));
+            index.boundary = Buffer.alloc(Math.min(256, index.offset));
+            if (index.boundary.length) await file.read(index.boundary, 0, index.boundary.length, index.offset - index.boundary.length);
+            index.size = position;
+            index.modified = modified;
+        }
+        usageIndexes.set(filePath, index);
+        let entries = [...usageIndexes.values()].reduce((n, value) => n + value.entries.size, 0);
+        while (usageIndexes.size > 32 || entries > 100_000) {
+            const oldest = usageIndexes.keys().next().value!;
+            entries -= usageIndexes.get(oldest)!.entries.size;
+            usageIndexes.delete(oldest);
+        }
+        return index;
+    } catch (error) {
+        usageIndexes.delete(filePath);
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+        throw error;
+    } finally {
+        try { await file?.close(); } finally {
+            const next = scanWaiters.shift();
+            if (next) next();
+            else activeScans--;
+        }
+    }
+}
+
+/** Read appended transcript bytes once, deduplicate UUID updates, and reprice
+ * the small per-model aggregates without reparsing unchanged history. */
 export async function parseSessionTokenUsage(
     sessionFilePath: string,
     pricingMap?: Record<string, ModelPricing>
 ): Promise<TaskTokenUsage | null> {
-    if (!fs.existsSync(sessionFilePath)) {
-        console.log(`[TokenParser] Session file not found: ${sessionFilePath}`);
-        return null;
+    let scan = scans.get(sessionFilePath);
+    if (!scan) {
+        scan = refreshUsageIndex(sessionFilePath).finally(() => scans.delete(sessionFilePath));
+        scans.set(sessionFilePath, scan);
     }
-
-    return new Promise((resolve, reject) => {
-        // Aggregated totals
-        let totalInputTokens = 0;
-        let totalOutputTokens = 0;
-        let totalCacheCreationTokens = 0;
-        let totalCacheReadTokens = 0;
-        let totalCostUsd = 0;
-        let hasCostUsdFromEntries = false;
-
-        // Per-model breakdown
-        const modelBreakdown: Record<string, ModelTokenUsage> = {};
-
-        // Track seen UUIDs for deduplication
-        // For assistant entries: we overwrite on each UUID, keeping only the latest (final) values
-        const assistantUsageByUuid = new Map<string, { model: string; usage: JsonlUsage; costUSD?: number }>();
-
-        // Tool result entries (subagent usage) — also deduplicate by UUID
-        const toolResultUsageByUuid = new Map<string, JsonlUsage>();
-
-        let lineCount = 0;
-        let parseErrorCount = 0;
-
-        const fileStream = fs.createReadStream(sessionFilePath);
-        const rl = readline.createInterface({
-            input: fileStream,
-            crlfDelay: Infinity
-        });
-
-        rl.on('line', (line) => {
-            lineCount++;
-            try {
-                const entry = JSON.parse(line);
-
-                // Process assistant messages
-                if (entry.type === 'assistant' && entry.message?.usage && entry.uuid) {
-                    const msg = entry as JsonlAssistantEntry;
-                    const usage = msg.message!.usage!;
-                    const rawModel = msg.message!.model;
-                    if (!rawModel) {
-                        console.warn(`[TokenParser] Assistant entry ${entry.uuid} missing model field`);
-                    }
-                    const model = rawModel || 'unknown';
-                    const stopReason = msg.message!.stop_reason;
-
-                    // Only count entries with a stop_reason (final entries, not partials)
-                    if (stopReason) {
-                        assistantUsageByUuid.set(entry.uuid, {
-                            model,
-                            usage,
-                            costUSD: msg.costUSD
-                        });
-                    }
-                }
-
-                // Process tool result entries (subagent usage)
-                if (entry.type === 'user' && entry.toolUseResult?.usage && entry.uuid) {
-                    const toolEntry = entry as JsonlToolResultEntry;
-                    const usage = toolEntry.toolUseResult!.usage!;
-                    toolResultUsageByUuid.set(entry.uuid, usage);
-                }
-            } catch (e) {
-                parseErrorCount++;
-                // Skip malformed lines — file may be actively written to
-            }
-        });
-
-        rl.on('close', () => {
-            if (parseErrorCount > 0) {
-                console.log(`[TokenParser] Skipped ${parseErrorCount}/${lineCount} malformed lines in ${sessionFilePath}`);
-            }
-
-            // Aggregate assistant usage (deduplicated by UUID)
-            for (const [, data] of assistantUsageByUuid) {
-                const { model, usage, costUSD } = data;
-                const inputTokens = usage.input_tokens || 0;
-                const outputTokens = usage.output_tokens || 0;
-                const cacheCreationTokens = usage.cache_creation_input_tokens || 0;
-                const cacheReadTokens = usage.cache_read_input_tokens || 0;
-
-                totalInputTokens += inputTokens;
-                totalOutputTokens += outputTokens;
-                totalCacheCreationTokens += cacheCreationTokens;
-                totalCacheReadTokens += cacheReadTokens;
-
-                // Use costUSD from entry if available
-                if (costUSD !== undefined && costUSD !== null) {
-                    totalCostUsd += costUSD;
-                    hasCostUsdFromEntries = true;
-                }
-
-                // Per-model breakdown
-                if (!modelBreakdown[model]) {
-                    modelBreakdown[model] = {
-                        inputTokens: 0,
-                        outputTokens: 0,
-                        cacheCreationTokens: 0,
-                        cacheReadTokens: 0,
-                        costUsd: 0
-                    };
-                }
-                modelBreakdown[model].inputTokens += inputTokens;
-                modelBreakdown[model].outputTokens += outputTokens;
-                modelBreakdown[model].cacheCreationTokens += cacheCreationTokens;
-                modelBreakdown[model].cacheReadTokens += cacheReadTokens;
-
-                if (costUSD !== undefined && costUSD !== null) {
-                    modelBreakdown[model].costUsd += costUSD;
-                }
-            }
-
-            // Aggregate tool result usage (subagent calls — deduplicated by UUID)
-            for (const [, usage] of toolResultUsageByUuid) {
-                const inputTokens = usage.input_tokens || 0;
-                const outputTokens = usage.output_tokens || 0;
-                const cacheCreationTokens = usage.cache_creation_input_tokens || 0;
-                const cacheReadTokens = usage.cache_read_input_tokens || 0;
-
-                totalInputTokens += inputTokens;
-                totalOutputTokens += outputTokens;
-                totalCacheCreationTokens += cacheCreationTokens;
-                totalCacheReadTokens += cacheReadTokens;
-
-                // Tool results don't have per-model info, aggregate under 'subagent'
-                const subagentKey = 'subagent';
-                if (!modelBreakdown[subagentKey]) {
-                    modelBreakdown[subagentKey] = {
-                        inputTokens: 0,
-                        outputTokens: 0,
-                        cacheCreationTokens: 0,
-                        cacheReadTokens: 0,
-                        costUsd: 0
-                    };
-                }
-                modelBreakdown[subagentKey].inputTokens += inputTokens;
-                modelBreakdown[subagentKey].outputTokens += outputTokens;
-                modelBreakdown[subagentKey].cacheCreationTokens += cacheCreationTokens;
-                modelBreakdown[subagentKey].cacheReadTokens += cacheReadTokens;
-            }
-
-            // Always calculate cost from token counts using pricing.
-            // Note: costUSD is NOT present in JSONL session files — only in
-            // `--output-format json` final output. So we always compute it.
-            if (pricingMap) {
-                totalCostUsd = 0;
-                for (const [model, modelUsage] of Object.entries(modelBreakdown)) {
-                    const pricing = pricingMap[model];
-                    if (!pricing && model !== 'subagent' && model !== 'unknown') {
-                        console.warn(`[TokenParser] No pricing found for model "${model}", cost will be $0`);
-                    }
-                    const cost = calculateCost(modelUsage, pricing);
-                    modelUsage.costUsd = cost;
-                    totalCostUsd += cost;
-                }
-            }
-
-            const result: TaskTokenUsage = {
-                inputTokens: totalInputTokens,
-                outputTokens: totalOutputTokens,
-                cacheCreationTokens: totalCacheCreationTokens,
-                cacheReadTokens: totalCacheReadTokens,
-                totalCostUsd,
-                modelBreakdown,
-                lastUpdated: new Date().toISOString()
-            };
-
-            console.log(`[TokenParser] Parsed ${sessionFilePath}: ${assistantUsageByUuid.size} assistant turns, ${toolResultUsageByUuid.size} tool results, ${totalInputTokens} in / ${totalOutputTokens} out, cost $${totalCostUsd.toFixed(4)}`);
-
-            resolve(result);
-        });
-
-        rl.on('error', (err) => {
-            console.error(`[TokenParser] Error reading session file ${sessionFilePath}:`, err.message);
-            reject(err);
-        });
-    });
+    const index = await scan;
+    if (!index) return null;
+    const result: TaskTokenUsage = {
+        inputTokens: 0, outputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0,
+        totalCostUsd: 0, modelBreakdown: {}, lastUpdated: new Date().toISOString(),
+    };
+    for (const [model, usage] of Object.entries(index.models)) {
+        const costUsd = pricingMap ? calculateCost(usage, pricingMap[model]) : usage.costUsd;
+        result.modelBreakdown![model] = { ...usage, costUsd };
+        result.inputTokens += usage.inputTokens;
+        result.outputTokens += usage.outputTokens;
+        result.cacheCreationTokens += usage.cacheCreationTokens;
+        result.cacheReadTokens += usage.cacheReadTokens;
+        result.totalCostUsd += costUsd;
+    }
+    return result;
 }
 
 /**
@@ -284,9 +217,6 @@ export async function getTaskTokenUsage(
     pricingMap?: Record<string, ModelPricing>
 ): Promise<TaskTokenUsage | null> {
     const [sessionFilePath] = claudeSessionFiles(workspacePath, sessionId);
-
-    console.log(`[TokenParser] Getting token usage for session ${sessionId} in workspace ${workspacePath}`);
-    console.log(`[TokenParser] Session file path: ${sessionFilePath}`);
 
     if (!sessionFilePath) return null;
     return parseSessionTokenUsage(sessionFilePath, pricingMap);

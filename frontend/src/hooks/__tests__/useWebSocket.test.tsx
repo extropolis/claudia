@@ -292,6 +292,14 @@ afterEach(() => {
 // ===========================================================================
 
 describe('useWebSocket — connection lifecycle', () => {
+    it('does not rerender its host on unrelated draft-input updates', () => {
+        let renders = 0;
+        renderHook(() => { renders++; return useWebSocket(); });
+        const before = renders;
+        act(() => { useTaskStore.getState().setTaskDraftInput('background-task', 'typing'); });
+        expect(renders).toBe(before);
+    });
+
     it('opens exactly one socket to the configured URL on mount', () => {
         renderHook(() => useWebSocket());
 
