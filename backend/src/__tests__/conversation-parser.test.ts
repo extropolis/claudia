@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mkdirSync, rmSync, writeFileSync, existsSync, openSync, ftruncateSync, closeSync, promises } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import {
@@ -384,6 +384,35 @@ describe('getWorkspaceSessions', () => {
     afterEach(() => {
         process.env.HOME = originalHome;
         rmSync(testHome, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    });
+
+    it('bounds header reads even when 50 transcripts are each 20MB', async () => {
+        const projectsDir = join(testHome, '.claude', 'projects', '-test-workspace');
+        mkdirSync(projectsDir, { recursive: true });
+        for (let i = 0; i < 50; i++) {
+            const file = join(projectsDir, `${i}.jsonl`);
+            writeFileSync(file, JSON.stringify({ type: 'summary', summary: `session ${i}` }) + '\n');
+            const fd = openSync(file, 'r+');
+            try { ftruncateSync(fd, 20 * 1024 * 1024); } finally { closeSync(fd); }
+        }
+        let bytes = 0;
+        const realOpen = promises.open;
+        vi.spyOn(promises, 'open').mockImplementation(async (...args) => {
+            const handle = await realOpen(...args);
+            const realRead = handle.read.bind(handle);
+            vi.spyOn(handle, 'read').mockImplementation(async (...readArgs: any[]) => {
+                const result = await (realRead as any)(...readArgs);
+                bytes += result.bytesRead;
+                return result;
+            });
+            return handle;
+        });
+        try {
+            const sessions = await getWorkspaceSessions(testWorkspace, 'claude-code');
+            expect(sessions).toHaveLength(50);
+            expect(sessions.every(session => session.summary?.startsWith('session '))).toBe(true);
+            expect(bytes).toBe(50 * 64 * 1024); // 3.125MB, not 1GB
+        } finally { vi.restoreAllMocks(); }
     });
 
     it('should return empty array for non-existent projects dir', async () => {

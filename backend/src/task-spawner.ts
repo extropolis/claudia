@@ -5,10 +5,10 @@ import { Task, TaskState, TaskGitState, WaitingInputType, BackendType, PORTS, Ta
 import { fileURLToPath } from 'url';
 import { dirname, join, resolve } from 'path';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, unlinkSync, renameSync, appendFileSync, statSync, openSync, readSync, closeSync } from 'fs';
-import { writeFile as writeFileAsync, rename as renameAsync, unlink as unlinkAsync, appendFile as appendFileAsync, stat as statAsync, open as openAsync, readFile as readFileAsync } from 'fs/promises';
+import { writeFile as writeFileAsync, rename as renameAsync, unlink as unlinkAsync, appendFile as appendFileAsync, stat as statAsync, open as openAsync, readFile as readFileAsync, mkdir as mkdirAsync } from 'fs/promises';
 import { tmpdir, homedir, cpus, CpuInfo } from 'os';
 import { readHandoffMark } from './export-import/handoff.js';
-import { execFileSync, execSync } from 'child_process';
+import { execFile, execFileSync, execSync } from 'child_process';
 import { atomicWriteFileSync, atomicWriteFileAsync } from './utils/atomic-write.js';
 import { loadVersioned, type VersionedFile } from './utils/schema-version.js';
 import { buildSettingsLocalContent } from './settings-local.js';
@@ -477,7 +477,10 @@ interface InternalTask extends Task {
     gitStateBefore?: Partial<TaskGitState>;
     systemPrompt?: string;
     lastOutputLength: number; // Track output size for state polling
-    totalOutputSize: number; // Running total of outputHistory size — avoids O(n) reduce on every chunk
+    totalOutputSize: number; // Retained bytes, decreases when history is trimmed.
+    outputSequence?: number; // Monotonic PTY activity, independent of retained history.
+    completionCheckPending?: boolean;
+    historyFileSeeded?: boolean; // Avoid checking an already-seeded idle history on every save.
     savedBufferCount: number; // How many outputHistory buffers have been written to disk (for incremental saves)
     hasStartedProcessing: boolean; // True once Claude actually starts processing (output changes after prompt)
     stateTransitionLock?: boolean; // Prevents concurrent state transitions during polling
@@ -680,6 +683,8 @@ export class TaskSpawner extends EventEmitter {
     private readonly memoryMinLiveTasks: number;
     private readonly memoryGuardIntervalMs: number;
     private memoryGuardInterval: NodeJS.Timeout | null = null;
+    private memoryGuardInFlight = false;
+    private pendingTreeKills = new Set<number>();
     /** CPU busy% (system-wide) that, combined with too many live sessions, triggers shedding. 0 disables. */
     private readonly cpuBusyThresholdPct: number;
     /** Live-session cap = logical cores * this multiplier. Only enforced once CPU is also busy. */
@@ -1883,11 +1888,11 @@ export class TaskSpawner extends EventEmitter {
             return;
         }
         this.memoryGuardInterval = setInterval(() => {
-            try {
-                this.enforceResourceBudget();
-            } catch (e) {
+            if (this.memoryGuardInFlight) return;
+            this.memoryGuardInFlight = true;
+            void this.enforceResourceBudget().catch(e => {
                 logger.error('Resource guard threw', { error: (e as Error).message });
-            }
+            }).finally(() => { this.memoryGuardInFlight = false; });
         }, this.memoryGuardIntervalMs);
         this.memoryGuardInterval.unref?.();
         logger.info('Resource guard started', {
@@ -1916,7 +1921,7 @@ export class TaskSpawner extends EventEmitter {
      * whose Claude CLI is repainting a spinner looks busy by output alone even
      * when the human walked away hours ago.
      */
-    private enforceResourceBudget(): void {
+    private async enforceResourceBudget(): Promise<void> {
         const candidates: GuardCandidate[] = [];
         for (const task of this.tasks.values()) {
             const pid = task.process?.pid;
@@ -1949,10 +1954,19 @@ export class TaskSpawner extends EventEmitter {
 
         if (candidates.length === 0) return;
 
-        const rssByPid = measureRssByPid(candidates.map(c => c.pid!));
+        const rssByPid = this.memoryBudgetPct > 0
+            ? await measureRssByPid(candidates.map(c => c.pid!))
+            : new Map<number, number>();
+        // A user may have resumed a task while the process query was running.
+        const currentCandidates = candidates.flatMap(candidate => {
+            const task = this.tasks.get(candidate.id);
+            return task && task.process?.pid === candidate.pid ? [{
+                ...candidate, state: task.state, lastActivity: task.lastUserActivity ?? task.lastActivity,
+            }] : [];
+        });
         const budgetBytes = this.memoryBudgetPct > 0 ? budgetBytesFromPct(this.memoryBudgetPct) : Infinity;
         const { toDisconnect, usedBytes, projectedBytes } = selectTasksToDisconnect({
-            tasks: candidates,
+            tasks: currentCandidates,
             rssByPid,
             budgetBytes,
             minLive: this.memoryMinLiveTasks,
@@ -2020,8 +2034,29 @@ export class TaskSpawner extends EventEmitter {
      * endpoint-protected machines, so shutdown pays one spawn, not one per task.
      * Best-effort — a non-zero exit usually just means the tree was already gone.
      */
-    private taskkillTrees(pids: number[]): void {
-        if (process.platform !== 'win32' || pids.length === 0) return;
+    private taskkillTrees(pids: number[], synchronous = false): void {
+        if (process.platform !== 'win32') return;
+        if (synchronous) {
+            pids = [...new Set([...pids, ...this.pendingTreeKills])];
+            this.pendingTreeKills.clear();
+        }
+        if (pids.length === 0) return;
+        if (!synchronous) {
+            const alreadyQueued = this.pendingTreeKills.size > 0;
+            for (const pid of pids) this.pendingTreeKills.add(pid);
+            if (!alreadyQueued) queueMicrotask(() => {
+                const pending = [...this.pendingTreeKills];
+                this.pendingTreeKills.clear();
+                if (!pending.length) return;
+                const args = pending.flatMap(pid => ['/PID', String(pid)]);
+                try {
+                    execFile('taskkill', [...args, '/T', '/F'], { timeout: 15_000, windowsHide: true }, () => {
+                        // Best effort: already-exited descendants are normal.
+                    });
+                } catch { /* The process tree may already be gone. */ }
+            });
+            return;
+        }
         const args: string[] = [];
         for (const pid of pids) args.push('/PID', String(pid));
         args.push('/T', '/F');
@@ -2196,7 +2231,7 @@ export class TaskSpawner extends EventEmitter {
                 continue;
             }
 
-            const currentLength = task.totalOutputSize;
+            const currentLength = task.outputSequence ?? task.totalOutputSize;
             const outputChanged = currentLength !== task.lastOutputLength;
             task.lastOutputLength = currentLength;
 
@@ -2262,12 +2297,18 @@ export class TaskSpawner extends EventEmitter {
                         // triggered by transitionTaskState includes the latest costs.
                         // Guard: only transition to idle if the task is still in 'busy' state when
                         // captureTokenUsage resolves — a new user turn may have started in the meantime.
+                        if (task.completionCheckPending) continue;
+                        task.completionCheckPending = true;
+                        const activity = task.lastActivity;
                         this.captureTokenUsage(task.id)
                             .catch(err => {
                                 logger.error('Unhandled error in captureTokenUsage', { taskId: task.id, error: err instanceof Error ? err.message : String(err) });
                             })
                             .finally(() => {
-                                if (task.state === 'busy') {
+                                task.completionCheckPending = false;
+                                if (this.tasks.get(task.id) === task && task.state === 'busy'
+                                    && (task.outputSequence ?? task.totalOutputSize) === currentLength
+                                    && task.lastActivity === activity) {
                                     this.transitionTaskState(task, 'idle', undefined, 'polling: output stable');
                                 }
                             });
@@ -3043,7 +3084,7 @@ export class TaskSpawner extends EventEmitter {
         }
     }
 
-    private saveTasks(): void {
+    private saveTasks(flushHistory = true): void {
         try {
             // NOTE: this used to compare tasks.json's mtime against the value
             // recorded at load and refuse to save when it had moved, as a proxy
@@ -3059,7 +3100,7 @@ export class TaskSpawner extends EventEmitter {
 
             // Ensure history directory exists
             const historyDir = this.getHistoryDir();
-            if (!existsSync(historyDir)) {
+            if (flushHistory && !existsSync(historyDir)) {
                 mkdirSync(historyDir, { recursive: true });
             }
 
@@ -3069,7 +3110,7 @@ export class TaskSpawner extends EventEmitter {
                 // decoded base64, concatenated, re-encoded, and wrote back — for EVERY task
                 // on EVERY save. With 15+ tasks and 112MB of history, this caused OOM crashes.
                 const historyPath = this.getTaskHistoryPath(task.id);
-                try {
+                if (flushHistory) try {
                     if (task.previousHistory && !existsSync(historyPath)) {
                         // Legacy/first-seed: previousHistory came from in-memory/tasks.json
                         // and no on-disk file exists yet. Seed the file once; subsequent saves
@@ -3259,25 +3300,10 @@ export class TaskSpawner extends EventEmitter {
     }
 
     /**
-     * Async, parallelized twin of {@link saveTasks}. Used ONLY by the debounced
-     * background save (`runDebouncedSave`, invoked from `scheduleSave`'s timer) —
-     * `saveNow`/shutdown keep calling the synchronous `saveTasks` unchanged, since
-     * that path must complete before an abrupt process kill can interrupt it.
-     *
-     * Same logic and same safety nets (refuse-to-overwrite
-     * -non-empty-with-empty guard, `.bak` rollover) as `saveTasks`. The only
-     * structural difference: each live task's history-file handling is an
-     * independent async job, run concurrently via `Promise.allSettled` instead of
-     * a sequential blocking loop — this is what actually parallelizes the I/O.
-     *
-     * Known accepted trade-off: if a synchronous `saveNow()` (e.g. shutdown) lands
-     * while a task's history job here is mid-flight, both could append the same
-     * slice of new terminal output once each — a rare, cosmetic duplicate-lines
-     * possibility in that task's history file. This can never corrupt or lose data
-     * in tasks.json itself: that file is always a full atomic overwrite derived
-     * fresh from current in-memory state into a private tmp file before an atomic
-     * rename, so whichever of two concurrent writers renames last simply wins, and
-     * both would contain valid, current state.
+     * Flush dirty histories with at most four filesystem jobs at once, then
+     * snapshot current task metadata. Buffer identities survive PTY eviction,
+     * unlike array-length watermarks captured after an asynchronous write.
+     * Shutdown still uses the synchronous save path for durability.
      */
     private async saveTasksAsync(): Promise<void> {
         try {
@@ -3285,53 +3311,63 @@ export class TaskSpawner extends EventEmitter {
             // the note in saveTasks(): single-instance exclusion is enforced at
             // boot by instance-lock.ts.
             const tasksToSave: PersistedTask[] = [];
-            const historyJobs: Promise<void>[] = [];
+            const historyJobs: Array<() => Promise<void>> = [];
 
             const historyDir = this.getHistoryDir();
-            if (!existsSync(historyDir)) {
-                mkdirSync(historyDir, { recursive: true });
-            }
+            await mkdirAsync(historyDir, { recursive: true });
 
             for (const task of this.tasks.values()) {
                 const historyPath = this.getTaskHistoryPath(task.id);
-                historyJobs.push((async () => {
-                    try {
-                        if (task.previousHistory && !existsSync(historyPath)) {
-                            const buffers: Buffer[] = [task.previousHistory];
-                            if (task.outputHistory.length > 0) {
-                                buffers.push(...task.outputHistory);
-                            }
-                            const fullHistory = Buffer.concat(buffers);
-                            await this.atomicWriteHistoryAsync(historyPath, fullHistory.toString('utf8'));
-                            task.savedBufferCount = task.outputHistory.length;
-                        } else if (!existsSync(historyPath)) {
-                            if (task.outputHistory.length > 0) {
-                                const fullHistory = Buffer.concat(task.outputHistory);
-                                await this.atomicWriteHistoryAsync(historyPath, fullHistory.toString('utf8'));
-                                task.savedBufferCount = task.outputHistory.length;
-                            }
-                        } else if (task.savedBufferCount < task.outputHistory.length) {
-                            const newBuffers = task.outputHistory.slice(task.savedBufferCount);
-                            if (newBuffers.length > 0) {
-                                let raw = (this.historyAppendCarry.get(task.id) || '') + Buffer.concat(newBuffers).toString('utf8');
+                // A clean task needs no history stat/open at all. A missing file
+                // is seeded when output first arrives (or previousHistory exists).
+                if (task.savedBufferCount < task.outputHistory.length || (task.previousHistory && !task.historyFileSeeded)) {
+                    historyJobs.push(async () => {
+                        try {
+                            if (this.tasks.get(task.id) !== task) return;
+                            const exists = await statAsync(historyPath).then(() => true, error => {
+                                if (error.code === 'ENOENT') return false;
+                                throw error;
+                            });
+                            if (this.tasks.get(task.id) !== task) return;
+                            // Snapshot AFTER the async stat. Remember buffer identity,
+                            // not array length: the PTY may append AND evict while I/O
+                            // is pending. Only buffers in this write may be marked saved.
+                            const buffers = task.outputHistory.slice(exists ? task.savedBufferCount : 0);
+                            const anchor = buffers[buffers.length - 1];
+                            if (!exists) {
+                                const seed = task.previousHistory ? [task.previousHistory, ...buffers] : buffers;
+                                if (seed.length) await this.atomicWriteHistoryAsync(historyPath, Buffer.concat(seed).toString('utf8'));
+                            } else if (buffers.length) {
+                                let raw = (this.historyAppendCarry.get(task.id) || '') + Buffer.concat(buffers).toString('utf8');
                                 const cut = incompleteEscapeSuffixStart(raw);
-                                if (cut >= 0 && raw.length - cut <= 16) {
-                                    this.historyAppendCarry.set(task.id, raw.slice(cut));
-                                    raw = raw.slice(0, cut);
-                                } else {
-                                    this.historyAppendCarry.delete(task.id);
-                                }
-                                const newData = stripTerminalQueries(raw);
-                                await appendFileAsync(historyPath, newData);
-                                task.savedBufferCount = task.outputHistory.length;
-                                await this.rotateHistoryFileIfNeededAsync(historyPath);
+                                const carry = cut >= 0 && raw.length - cut <= 16 ? raw.slice(cut) : '';
+                                if (carry) raw = raw.slice(0, cut);
+                                await appendFileAsync(historyPath, stripTerminalQueries(raw));
+                                if (carry) this.historyAppendCarry.set(task.id, carry);
+                                else this.historyAppendCarry.delete(task.id);
                             }
+                            task.historyFileSeeded = true;
+                            if (anchor) {
+                                const index = task.outputHistory.indexOf(anchor);
+                                task.savedBufferCount = Math.max(task.savedBufferCount, index < 0 ? 0 : index + 1);
+                            }
+                            if (buffers.length) await this.rotateHistoryFileIfNeededAsync(historyPath);
+                        } catch (e) {
+                            console.error(`[TaskSpawner] Failed to save history for task ${task.id}:`, e);
                         }
-                    } catch (e) {
-                        console.error(`[TaskSpawner] Failed to save history for task ${task.id}:`, e);
-                    }
-                })());
+                    });
+                }
 
+            }
+
+            // Bound I/O concurrency on endpoint-protected or redirected storage.
+            // A failed history job must not prevent saving the remaining tasks.
+            let nextHistory = 0;
+            await Promise.allSettled(Array.from({ length: Math.min(4, historyJobs.length) }, async () => {
+                while (nextHistory < historyJobs.length) await historyJobs[nextHistory++]();
+            }));
+
+            for (const task of this.tasks.values()) {
                 const wasInterrupted = true;
                 const wasMidTurn = task.state === 'busy' || task.state === 'starting';
                 const shouldContinue = wasMidTurn && task.sessionId != null;
@@ -3358,12 +3394,6 @@ export class TaskSpawner extends EventEmitter {
                     taskNumber: task.taskNumber,
                 });
             }
-
-            // Parallelize: every task's history file is independent, so there is no
-            // reason to write them one at a time. allSettled — one task's history
-            // failure (already logged above) must not abort the others or the main
-            // tasks.json write below.
-            await Promise.allSettled(historyJobs);
 
             for (const task of this.disconnectedTasks.values()) {
                 tasksToSave.push(task);
@@ -4787,7 +4817,8 @@ ${this.configStore?.getTodoEnabled() ? `**TODO work-plan (keep it live in the to
         // This is the critical state that must survive a Windows restart, where
         // TerminateProcess skips every exit handler and a debounced save is lost.
         this.sessionToTaskId.set(preassignedSessionId, id);
-        this.saveTasks();
+        this.saveTasks(false);
+        this.scheduleSave();
         this.emit('taskCreated', this.toPublicTask(task));
         // Fallback only: with --session-id the id is already known, so the capture
         // handler (guarded on !task.sessionId) is a no-op unless the id goes stale.
@@ -4815,6 +4846,7 @@ ${this.configStore?.getTodoEnabled() ? `**TODO work-plan (keep it live in the to
             }
 
             const buffer = Buffer.from(data, 'utf8');
+            task.outputSequence = (task.outputSequence ?? task.totalOutputSize) + buffer.length;
             task.outputHistory.push(buffer);
             task.totalOutputSize += buffer.length;
 
@@ -5088,7 +5120,7 @@ ${this.configStore?.getTodoEnabled() ? `**TODO work-plan (keep it live in the to
         try {
             const pricingMap = this.configStore?.getTokenPricing();
             const usage = await getTaskTokenUsage(task.workspaceId, task.sessionId, pricingMap);
-            if (!usage) return;
+            if (!usage || this.tasks.get(taskId) !== task) return;
 
             task.tokenUsage = usage;
             this.emit('taskTokenUsage', taskId, usage);
@@ -7010,7 +7042,7 @@ ${this.configStore?.getTodoEnabled() ? `**TODO work-plan (keep it live in the to
                 // Process might already be dead
             }
         }
-        this.taskkillTrees(destroyPids);
+        this.taskkillTrees(destroyPids, true);
         this.tasks.clear();
     }
 

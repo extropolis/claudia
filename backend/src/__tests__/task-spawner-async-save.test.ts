@@ -1,3 +1,4 @@
+vi.mock('fs/promises', async importOriginal => ({ ...await importOriginal<typeof import('fs/promises')>() }));
 /**
  * The async, parallelized background save path (`saveTasksAsync`, reached via
  * `scheduleSave` -> `runDebouncedSave`).
@@ -22,6 +23,7 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, utimesSync, existsSync } from 'fs';
 import { join } from 'path';
 import { homedir } from 'os';
+import * as fsPromises from 'fs/promises';
 import { TaskSpawner } from '../task-spawner.js';
 
 interface Ctx {
@@ -90,6 +92,7 @@ function internals(s: TaskSpawner): AsyncSaveInternals {
 }
 
 afterEach(() => {
+    vi.restoreAllMocks();
     for (const ctx of active.splice(0)) {
         try { ctx.spawner?.destroy(); } catch { /* best effort */ }
         try { rmSync(ctx.base, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch { /* best effort */ }
@@ -217,6 +220,72 @@ describe('saveTasksAsync — live task history writes', () => {
             const historyPath = join(ctx.base, 'task-histories', `${id}.txt`);
             expect(readFileSync(historyPath, 'utf-8')).toBe(`output for ${id}\n`);
         }
+    });
+});
+
+describe('slow history I/O regressions', () => {
+    it('keeps output arriving while a new history is seeded', async () => {
+        const ctx = seed([]);
+        const s = startSpawner(ctx);
+        const task = { id: 'seed-race', prompt: 'race', workspaceId: ctx.base, state: 'idle',
+            createdAt: new Date(), lastActivity: new Date(), outputHistory: [Buffer.from('A')], savedBufferCount: 0 };
+        internals(s).tasks.set(task.id, task);
+        const inner = s as unknown as { atomicWriteHistoryAsync(path: string, data: string): Promise<void> };
+        const original = inner.atomicWriteHistoryAsync.bind(inner);
+        let unblock!: () => void;
+        let started!: () => void;
+        const entered = new Promise<void>(resolve => { started = resolve; });
+        vi.spyOn(inner, 'atomicWriteHistoryAsync').mockImplementationOnce(async (path, data) => {
+            started();
+            await new Promise<void>(resolve => { unblock = resolve; });
+            await original(path, data);
+        });
+        const save = internals(s).saveTasksAsync();
+        await entered;
+        task.outputHistory.push(Buffer.from('B'));
+        unblock();
+        await save;
+        expect(task.savedBufferCount).toBe(1);
+        await internals(s).saveTasksAsync();
+        expect(readFileSync(join(ctx.base, 'task-histories', 'seed-race.txt'), 'utf8')).toBe('AB');
+    });
+
+    it.each([false, true])('keeps output arriving during an append unsaved (evict=%s)', async evict => {
+        const ctx = seed([]);
+        const s = startSpawner(ctx);
+        const task = { id: 'race', prompt: 'race', workspaceId: ctx.base, state: 'idle',
+            createdAt: new Date(), lastActivity: new Date(), outputHistory: [Buffer.from('A')], savedBufferCount: 0 };
+        internals(s).tasks.set(task.id, task);
+        await internals(s).saveTasksAsync();
+        task.outputHistory.push(Buffer.from('B'));
+        const realAppend = fsPromises.appendFile;
+        let unblock!: () => void;
+        let started!: () => void;
+        const entered = new Promise<void>(resolve => { started = resolve; });
+        vi.spyOn(fsPromises, 'appendFile').mockImplementationOnce(async (...args) => {
+            started();
+            await new Promise<void>(resolve => { unblock = resolve; });
+            await realAppend(...args);
+        });
+        const save = internals(s).saveTasksAsync();
+        await entered;
+        task.outputHistory.push(Buffer.from('C'));
+        if (evict) { task.outputHistory.splice(0, 2); task.savedBufferCount = 0; }
+        unblock();
+        await save;
+        expect(task.savedBufferCount).toBe(evict ? 0 : 2);
+        await internals(s).saveTasksAsync();
+        expect(readFileSync(join(ctx.base, 'task-histories', 'race.txt'), 'utf8')).toBe('ABC');
+    });
+
+    it('does not stat clean task histories on background saves', async () => {
+        const ctx = seed([]);
+        const s = startSpawner(ctx);
+        internals(s).tasks.set('clean', { id: 'clean', prompt: 'clean', workspaceId: ctx.base, state: 'idle',
+            createdAt: new Date(), lastActivity: new Date(), outputHistory: [Buffer.from('saved')], savedBufferCount: 1 });
+        const stat = vi.spyOn(fsPromises, 'stat');
+        await internals(s).saveTasksAsync();
+        expect(stat.mock.calls.some(([path]) => String(path).endsWith('clean.txt'))).toBe(false);
     });
 });
 

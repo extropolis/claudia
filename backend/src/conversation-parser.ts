@@ -205,46 +205,45 @@ async function getClaudeConversationHistory(workspacePath: string, sessionId: st
  */
 async function getClaudeWorkspaceSessions(workspacePath: string): Promise<Array<{ sessionId: string; summary?: string; lastModified: Date }>> {
     const projectDir = claudeSessionDir(workspacePath);
-
-    if (!fs.existsSync(projectDir)) {
-        return [];
+    let names: string[];
+    try { names = (await fs.promises.readdir(projectDir)).filter(f => f.endsWith('.jsonl')); }
+    catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+        throw error;
     }
-
-    const files = fs.readdirSync(projectDir)
-        .filter(f => f.endsWith('.jsonl'))
-        .map(f => ({
-            sessionId: path.basename(f, '.jsonl'),
-            path: path.join(projectDir, f),
-            lastModified: fs.statSync(path.join(projectDir, f)).mtime
-        }))
-        .sort((a, b) => b.lastModified.getTime() - a.lastModified.getTime());
-
-    // Get summaries from each file (just read first line which usually has summary)
+    const files: Array<{ sessionId: string; path: string; lastModified: Date }> = [];
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(4, names.length) }, async () => {
+        while (next < names.length) {
+            const name = names[next++];
+            try {
+                const filePath = path.join(projectDir, name);
+                const stat = await fs.promises.stat(filePath);
+                if (stat.isFile()) files.push({ sessionId: path.basename(name, '.jsonl'), path: filePath, lastModified: stat.mtime });
+            } catch { /* A transcript can disappear during discovery. */ }
+        }
+    }));
+    files.sort((a, b) => b.lastModified.getTime() - a.lastModified.getTime());
     const results: Array<{ sessionId: string; summary?: string; lastModified: Date }> = [];
-
-    for (const file of files.slice(0, 50)) { // Limit to 50 most recent
+    for (const file of files.slice(0, 50)) {
+        let handle: Awaited<ReturnType<typeof fs.promises.open>> | undefined;
         try {
-            const firstLines = fs.readFileSync(file.path, 'utf8').split('\n').slice(0, 5);
+            handle = await fs.promises.open(file.path, 'r');
+            // Summaries are optional. Never read a multi-megabyte transcript
+            // merely to display its label; long header lines fall back to the id.
+            const header = Buffer.alloc(64 * 1024);
+            const { bytesRead } = await handle.read(header, 0, header.length, 0);
             let summary: string | undefined;
-
-            for (const line of firstLines) {
+            for (const line of header.subarray(0, bytesRead).toString('utf8').split('\n', 5)) {
                 try {
                     const entry = JSON.parse(line);
-                    if (entry.type === 'summary' && entry.summary) {
-                        summary = entry.summary;
-                        break;
-                    }
-                } catch { /* skip */ }
+                    if (entry.type === 'summary' && entry.summary) { summary = entry.summary; break; }
+                } catch { /* malformed or longer than the bounded header */ }
             }
-
-            results.push({
-                sessionId: file.sessionId,
-                summary,
-                lastModified: file.lastModified
-            });
-        } catch { /* skip */ }
+            results.push({ sessionId: file.sessionId, summary, lastModified: file.lastModified });
+        } catch { /* A transcript can disappear before its header is read. */ }
+        finally { await handle?.close(); }
     }
-
     return results;
 }
 

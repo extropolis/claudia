@@ -1,5 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, rmSync, writeFileSync } from 'fs';
+vi.mock('fs/promises', async importOriginal => ({ ...await importOriginal<typeof import('fs/promises')>() }));
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mkdirSync, rmSync, writeFileSync, appendFileSync, renameSync } from 'fs';
+import * as fsPromises from 'fs/promises';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { calculateCost, parseSessionTokenUsage, getTaskTokenUsage } from '../token-parser.js';
@@ -156,6 +158,101 @@ describe('parseSessionTokenUsage', () => {
 
     afterEach(() => {
         rmSync(testDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    });
+
+    it('limits parallel scans and rebuilds evicted session indexes', async () => {
+        const paths = Array.from({ length: 35 }, (_, i) => join(testDir, `session-${i}.jsonl`));
+        for (const file of paths) writeFileSync(file, makeAssistant({ uuid: 'a', inputTokens: 42 }) + '\n');
+        const realOpen = fsPromises.open;
+        let active = 0;
+        let peak = 0;
+        vi.spyOn(fsPromises, 'open').mockImplementation(async (...args) => {
+            const handle = await realOpen(...args);
+            active++;
+            peak = Math.max(peak, active);
+            const close = handle.close.bind(handle);
+            vi.spyOn(handle, 'close').mockImplementation(async () => { await close(); active--; });
+            return handle;
+        });
+        try {
+            const result = await Promise.all(paths.map(file => parseSessionTokenUsage(file)));
+            expect(result.every(usage => usage?.inputTokens === 42)).toBe(true);
+            expect(peak).toBeLessThanOrEqual(2);
+            expect(active).toBe(0);
+            expect((await parseSessionTokenUsage(paths[0]))?.inputTokens).toBe(42);
+        } finally { vi.restoreAllMocks(); }
+    });
+
+    it('recovers after open errors without holding a scan slot', async () => {
+        const open = vi.spyOn(fsPromises, 'open').mockRejectedValueOnce(Object.assign(new Error('denied'), { code: 'EACCES' }));
+        try {
+            await expect(parseSessionTokenUsage(testFile)).rejects.toThrow('denied');
+        } finally { open.mockRestore(); }
+        writeFileSync(testFile, makeToolResult({ uuid: 'tool', inputTokens: 12 }) + '\n');
+        expect((await parseSessionTokenUsage(testFile))?.inputTokens).toBe(12);
+        appendFileSync(testFile, makeToolResult({ uuid: 'tool', inputTokens: 15 }) + '\n');
+        expect((await parseSessionTokenUsage(testFile))?.inputTokens).toBe(15);
+    });
+
+    it('detects an in-place rewrite followed by growth at the saved boundary', async () => {
+        writeFileSync(testFile, makeAssistant({ uuid: 'a', inputTokens: 1 }) + '\n');
+        await parseSessionTokenUsage(testFile);
+        writeFileSync(testFile, makeAssistant({ uuid: 'b', inputTokens: 20 }) + '\n' + makeAssistant({ uuid: 'c', inputTokens: 30 }) + '\n');
+        expect((await parseSessionTokenUsage(testFile))?.inputTokens).toBe(50);
+    });
+
+    it('reads only appended bytes and deduplicates concurrent scans', async () => {
+        writeFileSync(testFile, makeAssistant({ uuid: 'a', inputTokens: 1 }) + '\n' +
+            JSON.stringify({ type: 'tool', content: 'x'.repeat(1024 * 1024) }) + '\n');
+        await parseSessionTokenUsage(testFile);
+        const realOpen = fsPromises.open;
+        let bytes = 0;
+        const open = vi.spyOn(fsPromises, 'open').mockImplementation(async (...args) => {
+            const handle = await realOpen(...args);
+            const read = handle.read.bind(handle);
+            vi.spyOn(handle, 'read').mockImplementation(async (...readArgs: any[]) => {
+                const result = await (read as any)(...readArgs);
+                bytes += result.bytesRead;
+                return result;
+            });
+            return handle;
+        });
+        try {
+            await parseSessionTokenUsage(testFile);
+            expect(bytes).toBe(0);
+            const addition = makeAssistant({ uuid: 'b', inputTokens: 2 }) + '\n';
+            appendFileSync(testFile, addition);
+            const results = await Promise.all(Array.from({ length: 10 }, () => parseSessionTokenUsage(testFile)));
+            expect(results.every(result => result?.inputTokens === 3)).toBe(true);
+            expect(open).toHaveBeenCalledTimes(2); // unchanged check + one shared scan
+            expect(bytes).toBeLessThanOrEqual(Buffer.byteLength(addition) + 512);
+        } finally { vi.restoreAllMocks(); }
+    });
+
+    it('retries split UTF-8/JSON lines and updates rather than double counts UUIDs', async () => {
+        const line = makeAssistant({ uuid: 'é', inputTokens: 10 });
+        const bytes = Buffer.from(line);
+        const split = bytes.indexOf(Buffer.from('é')) + 1;
+        writeFileSync(testFile, bytes.subarray(0, split));
+        expect((await parseSessionTokenUsage(testFile))?.inputTokens).toBe(0);
+        appendFileSync(testFile, bytes.subarray(split));
+        expect((await parseSessionTokenUsage(testFile))?.inputTokens).toBe(10);
+        appendFileSync(testFile, '\n' + makeAssistant({ uuid: 'é', inputTokens: 20 }) + '\n');
+        expect((await parseSessionTokenUsage(testFile))?.inputTokens).toBe(20);
+    });
+
+    it('invalidates truncation and replacement, and reprices cached usage', async () => {
+        writeFileSync(testFile, makeAssistant({ uuid: 'old', inputTokens: 100 }) + '\n'.repeat(500));
+        await parseSessionTokenUsage(testFile);
+        writeFileSync(testFile, makeAssistant({ uuid: 'new', inputTokens: 10 }));
+        expect((await parseSessionTokenUsage(testFile))?.inputTokens).toBe(10);
+        writeFileSync(testFile + '.replacement', makeAssistant({ uuid: 'replacement', inputTokens: 30 }));
+        renameSync(testFile + '.replacement', testFile);
+        expect((await parseSessionTokenUsage(testFile))?.inputTokens).toBe(30);
+        const a = await parseSessionTokenUsage(testFile, { 'claude-sonnet-4-6': PRICING });
+        const b = await parseSessionTokenUsage(testFile, { 'claude-sonnet-4-6': { ...PRICING, inputPer1MTokens: 6 } });
+        expect(b!.totalCostUsd - a!.totalCostUsd).toBeCloseTo(30 * 3 / 1_000_000);
+        expect(a!.inputTokens).toBe(30); // callers never receive the mutable cache
     });
 
     it('returns null for non-existent file', async () => {

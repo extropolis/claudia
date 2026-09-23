@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow';
 import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { useTaskStore } from '../stores/taskStore';
 import { Task, Workspace, WorkspacePrInfo, TaskWorkStatus } from '@claudia/shared';
@@ -211,9 +212,9 @@ function TaskItem({ task, index, onDeleteTask, onInterruptTask, onArchiveTask, o
     const [editValue, setEditValue] = useState('');
     const editInputRef = useRef<HTMLInputElement>(null);
     const [, setTick] = useState(0);
-    const scheduledTasks = useTaskStore(state =>
-        Array.from(state.scheduledTasks.values()).filter(s => s.taskId === task.id)
-    );
+    const schedules = useTaskStore(state => state.scheduledTasks);
+    const scheduledTasks = useMemo(() =>
+        Array.from(schedules.values()).filter(s => s.taskId === task.id), [schedules, task.id]);
     const scheduledTaskCount = scheduledTasks.length;
     const allScheduledPaused = scheduledTaskCount > 0 && scheduledTasks.every(s => s.isPaused);
 
@@ -1085,7 +1086,17 @@ function WorkspaceSection({
         clearVoiceTranscript,
         taskSortBy,
         setTaskSortBy
-    } = useTaskStore();
+    } = useTaskStore(useShallow(state => ({
+        globalVoiceEnabled: state.globalVoiceEnabled,
+        focusedInputId: state.focusedInputId,
+        voiceTranscript: state.voiceTranscript,
+        voiceInterimTranscript: state.voiceInterimTranscript,
+        setFocusedInputId: state.setFocusedInputId,
+        consumeVoiceTranscript: state.consumeVoiceTranscript,
+        clearVoiceTranscript: state.clearVoiceTranscript,
+        taskSortBy: state.taskSortBy,
+        setTaskSortBy: state.setTaskSortBy,
+    })));
 
     const inputId = `new-task-${workspace.id}`;
     const isFocused = focusedInputId === inputId;
@@ -2511,7 +2522,27 @@ export function WorkspacePanel({
         lastSelectedTaskByWorkspace,
         pendingDeleteRequests,
         removePendingDeleteRequests
-    } = useTaskStore();
+    } = useTaskStore(useShallow(state => ({
+        tasks: state.tasks,
+        workspaces: state.workspaces,
+        selectedTaskId: state.selectedTaskId,
+        expandedWorkspaces: state.expandedWorkspaces,
+        toggleWorkspaceExpanded: state.toggleWorkspaceExpanded,
+        waitingInputNotifications: state.waitingInputNotifications,
+        unreadTaskIds: state.unreadTaskIds,
+        archivedTasks: state.archivedTasks,
+        showArchivedTasks: state.showArchivedTasks,
+        setShowArchivedTasks: state.setShowArchivedTasks,
+        reorderTasks: state.reorderTasks,
+        workspaceColumns: state.workspaceColumns,
+        setWorkspaceColumns: state.setWorkspaceColumns,
+        workspaceSortBy: state.workspaceSortBy,
+        setWorkspaceSortBy: state.setWorkspaceSortBy,
+        taskSortBy: state.taskSortBy,
+        lastSelectedTaskByWorkspace: state.lastSelectedTaskByWorkspace,
+        pendingDeleteRequests: state.pendingDeleteRequests,
+        removePendingDeleteRequests: state.removePendingDeleteRequests,
+    })));
 
     // Drag and drop state
     const [dragIndex, setDragIndex] = useState<number | null>(null);
@@ -2575,20 +2606,34 @@ export function WorkspacePanel({
         };
     }, [openMenuId]);
 
-    // Get last modified time for a workspace (most recent task activity).
-    // Defined here (above drag handlers) because handleDragEnd needs sortedWorkspaces.
-    const getWorkspaceLastModified = (workspaceId: string): Date => {
-        const workspaceTasks = Array.from(tasks.values()).filter(t => t.workspaceId === workspaceId);
-        if (workspaceTasks.length === 0) {
-            const workspace = workspaces.find(w => w.id === workspaceId);
-            return workspace ? new Date(workspace.createdAt) : new Date(0);
+    // Build the task/workspace indexes once per relevant update. Sorting
+    // workspaces must not rescan every task for every comparator invocation.
+    const taskIndex = useMemo(() => {
+        const byWorkspace = new Map<string, Task[]>();
+        const lastModified = new Map<string, number>();
+        for (const task of tasks.values()) {
+            const list = byWorkspace.get(task.workspaceId) ?? [];
+            list.push(task);
+            byWorkspace.set(task.workspaceId, list);
+            const time = new Date(task.lastActivity || task.createdAt).getTime();
+            lastModified.set(task.workspaceId, Math.max(lastModified.get(task.workspaceId) ?? 0, time));
         }
-        const mostRecent = workspaceTasks.reduce((latest, task) => {
-            const taskTime = new Date(task.lastActivity || task.createdAt).getTime();
-            return taskTime > latest ? taskTime : latest;
-        }, 0);
-        return new Date(mostRecent);
-    };
+        for (const list of byWorkspace.values()) list.sort((a, b) => compareTasksForDisplay(a, b, taskSortBy));
+        return { byWorkspace, lastModified };
+    }, [tasks, taskSortBy]);
+    const workspaceIndex = useMemo(() => {
+        const byId = new Map(workspaces.map(w => [w.id, w]));
+        const children = new Map<string, Workspace[]>();
+        for (const workspace of workspaces) {
+            if (!workspace.worktreeParentId) continue;
+            const list = children.get(workspace.worktreeParentId) ?? [];
+            list.push(workspace);
+            children.set(workspace.worktreeParentId, list);
+        }
+        return { byId, children };
+    }, [workspaces]);
+    const getWorkspaceLastModified = (workspaceId: string): Date =>
+        new Date(taskIndex.lastModified.get(workspaceId) ?? workspaceIndex.byId.get(workspaceId)?.createdAt ?? 0);
 
     // Sort workspaces based on user preference. 'manual' preserves the
     // backend-persisted order — drag-drop only has visible effect in this mode.
@@ -2682,22 +2727,15 @@ export function WorkspacePanel({
     // Get task IDs that have active questions
     const waitingInputTaskIds = new Set(waitingInputNotifications.keys());
 
-    // Sort tasks by user preference (shared canonical comparator).
-    const sortTasks = (taskList: Task[]): Task[] => {
-        return taskList.sort((a, b) => compareTasksForDisplay(a, b, taskSortBy));
-    };
-
-    // Direct tasks for a workspace (excludes tasks in child worktrees)
-    const getTasksForWorkspace = (workspaceId: string): Task[] => {
-        return sortTasks(Array.from(tasks.values()).filter(t => t.workspaceId === workspaceId));
-    };
+    const getTasksForWorkspace = (workspaceId: string): Task[] =>
+        taskIndex.byWorkspace.get(workspaceId) ?? [];
 
     // Build inline worktree groups for a parent workspace (recursive for nested worktrees)
     const getWorktreeGroupsForWorkspace = (parentId: string, depth = 0): WorktreeGroup[] => {
         if (depth > 3) return []; // guard against pathological nesting
-        const childWorkspaces = workspaces.filter(w => w.worktreeParentId === parentId);
+        const childWorkspaces = workspaceIndex.children.get(parentId) ?? [];
         return childWorkspaces.map(ws => {
-            const wsTasks = sortTasks(Array.from(tasks.values()).filter(t => t.workspaceId === ws.id));
+            const wsTasks = getTasksForWorkspace(ws.id);
             const subGroups = getWorktreeGroupsForWorkspace(ws.id, depth + 1);
             return {
                 workspace: ws,

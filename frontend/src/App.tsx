@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow';
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { WorkspacePanel } from './components/WorkspacePanel';
 import { ConfirmModal } from './components/ConfirmModal';
@@ -93,7 +94,25 @@ function App() {
         wsRef
     } = useWebSocket();
 
-    const { selectedTaskId, tasks, workspaces, setShowProjectPicker, chatMessages, chatTyping, isConnected, isServerReloading, isOffline, supervisorEnabled, aiCoreConfigured, showSystemStats, errorNotification, clearErrorNotification, unreadTaskIds, pendingJiraWrite, setPendingJiraWrite } = useTaskStore();
+    const { selectedTaskId, tasks, workspaces, setShowProjectPicker, chatMessages, chatTyping, isConnected, isServerReloading, isOffline, supervisorEnabled, aiCoreConfigured, showSystemStats, errorNotification, clearErrorNotification, unreadTaskIds, pendingJiraWrite, setPendingJiraWrite } = useTaskStore(useShallow(state => ({
+        selectedTaskId: state.selectedTaskId,
+        tasks: state.tasks,
+        workspaces: state.workspaces,
+        setShowProjectPicker: state.setShowProjectPicker,
+        chatMessages: state.chatMessages,
+        chatTyping: state.chatTyping,
+        isConnected: state.isConnected,
+        isServerReloading: state.isServerReloading,
+        isOffline: state.isOffline,
+        supervisorEnabled: state.supervisorEnabled,
+        aiCoreConfigured: state.aiCoreConfigured,
+        showSystemStats: state.showSystemStats,
+        errorNotification: state.errorNotification,
+        clearErrorNotification: state.clearErrorNotification,
+        unreadTaskIds: state.unreadTaskIds,
+        pendingJiraWrite: state.pendingJiraWrite,
+        setPendingJiraWrite: state.setPendingJiraWrite,
+    })));
     const selectedTask = selectedTaskId ? tasks.get(selectedTaskId) : null;
     const selectedWorkspace = selectedTask ? workspaces.find(w => w.id === selectedTask.workspaceId) : undefined;
 
